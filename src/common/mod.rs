@@ -38,8 +38,23 @@ where
     F: AsRef<Path> + Debug + Send + 'static,
     T: AsRef<Path> + Send + 'static,
 {
-    let from = from_dir.as_ref();
-    let to: &Path = to_dir.as_ref();
+    copy_dir_recursive_inner(
+        from_dir.as_ref().to_path_buf(),
+        to_dir.as_ref().to_path_buf(),
+        Vec::new(),
+    )
+    .await
+}
+
+/// Copies `from` into `to`, following symlinks. `ancestors` holds the canonical paths of the
+/// directories being copied above `from`, to detect symlink loops.
+async fn copy_dir_recursive_inner(
+    from: PathBuf,
+    to: PathBuf,
+    mut ancestors: Vec<PathBuf>,
+) -> Result<HashSet<PathBuf>> {
+    let from = from.as_path();
+    let to = to.as_path();
 
     // Source must exist and be a directory.
     let from_metadata = tokio::fs::metadata(from).await.with_context(|| {
@@ -58,6 +73,14 @@ where
             .with_context(|| format!("Unable to create target directory '{to:?}'."))?;
     }
 
+    let canonical_from = fs::canonicalize(from)
+        .await
+        .with_context(|| format!("Unable to take canonical path of '{from:?}'."))?;
+    if ancestors.contains(&canonical_from) {
+        bail!("Path '{from:?}' can not be copied as it is a symlink loop!");
+    }
+    ancestors.push(canonical_from);
+
     let mut collector = HashSet::new();
 
     // Copy files and recursively handle nested directories.
@@ -69,10 +92,20 @@ where
         .await
         .context(anyhow!("Unable to read next dir entry"))?
     {
-        if entry.file_type().await?.is_dir() {
-            let files = Box::pin(async move {
-                copy_dir_recursive(entry.path(), to.join(entry.file_name())).await
-            })
+        let mut file_type = entry.file_type().await?;
+        if file_type.is_symlink() {
+            // Follow the link, so a link to a directory is copied as a directory.
+            file_type = fs::metadata(entry.path())
+                .await
+                .with_context(|| format!("Unable to follow symlink '{:?}'.", entry.path()))?
+                .file_type();
+        }
+        if file_type.is_dir() {
+            let files = Box::pin(copy_dir_recursive_inner(
+                entry.path(),
+                to.join(entry.file_name()),
+                ancestors.clone(),
+            ))
             .await?;
             collector.extend(files);
         } else {

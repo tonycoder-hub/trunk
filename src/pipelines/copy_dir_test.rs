@@ -140,3 +140,81 @@ async fn ok_run_target_path_copy() -> Result<()> {
 
     Ok(())
 }
+
+/// Runs a copy-dir pipeline for `href`, relative to the test directory.
+async fn run_copy_dir(tmpdir: &tempfile::TempDir, cfg: Arc<RtcBuild>, href: &str) -> Result<()> {
+    let mut attrs = HashMap::new();
+    attrs.insert(ATTR_HREF.into(), href.into());
+    let cmd = CopyDir::new(cfg, Arc::new(tmpdir.path().to_path_buf()), attrs, 0)
+        .await
+        .context("error constructing CopyDir pipeline")?;
+    cmd.spawn()
+        .await
+        .context("unexpected task join error from pipeline")?
+        .map(|_| ())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ok_run_symlinked_dir_keeps_link_name() -> Result<()> {
+    // Assemble.
+    let (tmpdir, cfg, asset_dir) = setup_test_config().await?;
+    std::os::unix::fs::symlink(&asset_dir, tmpdir.path().join("linked"))?;
+    let staging_dist = cfg.staging_dist.clone();
+
+    // Action.
+    run_copy_dir(&tmpdir, cfg, "linked").await?;
+
+    // Assert.
+    let copied_file = tokio::fs::read_to_string(staging_dist.join("linked/test_file"))
+        .await
+        .context("error reading copied file")?;
+    anyhow::ensure!(
+        copied_file == "abc123",
+        "unexpected content '{copied_file}'"
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ok_run_nested_symlinked_dir() -> Result<()> {
+    // Assemble.
+    let (tmpdir, cfg, asset_dir) = setup_test_config().await?;
+    let shared = tmpdir.path().join("shared");
+    tokio::fs::create_dir_all(shared.join("deep")).await?;
+    tokio::fs::write(shared.join("deep/inner"), b"def456").await?;
+    std::os::unix::fs::symlink(&shared, asset_dir.join("nested"))?;
+    let staging_dist = cfg.staging_dist.clone();
+
+    // Action.
+    run_copy_dir(&tmpdir, cfg, "test_dir").await?;
+
+    // Assert.
+    let copied_file = tokio::fs::read_to_string(staging_dist.join("test_dir/nested/deep/inner"))
+        .await
+        .context("error reading copied file")?;
+    anyhow::ensure!(
+        copied_file == "def456",
+        "unexpected content '{copied_file}'"
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn err_run_symlink_loop() -> Result<()> {
+    // Assemble.
+    let (tmpdir, cfg, asset_dir) = setup_test_config().await?;
+    std::os::unix::fs::symlink(&asset_dir, asset_dir.join("loop"))?;
+
+    // Action.
+    let res = run_copy_dir(&tmpdir, cfg, "test_dir").await;
+
+    // Assert.
+    anyhow::ensure!(res.is_err(), "expected an error for a symlink loop");
+
+    Ok(())
+}

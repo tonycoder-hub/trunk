@@ -65,14 +65,19 @@ impl CopyDir {
         let canonical_path = fs::canonicalize(&self.path)
             .await
             .with_context(|| format!("error taking canonical path of directory {:?}", self.path))?;
-        let dir_name = canonical_path
+        // Name the output after the given path, not the target of a symlink. Fall back to the
+        // canonical path for paths such as `..` that have no name of their own.
+        let dir_name = self
+            .path
             .file_name()
-            .with_context(|| format!("could not get directory name of dir {:?}", canonical_path))?;
+            .or_else(|| canonical_path.file_name())
+            .with_context(|| format!("could not get directory name of dir {:?}", canonical_path))?
+            .to_owned();
 
         let dir_out = target_path(
             &self.cfg.staging_dist,
             self.target_path.as_deref(),
-            Some(dir_name),
+            Some(&dir_name),
         )
         .await?;
         copy_dir_recursive(canonical_path, dir_out).await?;
